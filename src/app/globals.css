@@ -125,3 +125,6 @@
 
 .logo-version-history{display:grid;gap:8px;margin-top:20px;padding-top:16px;border-top:1px solid var(--panel-border)}
 .logo-version-history h3{margin:0 0 4px;font-size:1rem;color:var(--text-primary)}
+
+/* Accessibilité des champs de mot de passe : contrôle de visibilité sans emoji. */
+.password-field{position:relative;display:flex;align-items:center;width:100%}.password-field input{padding-right:52px!important}.password-visibility-toggle{position:absolute;right:7px;top:50%;transform:translateY(-50%);width:36px;height:36px;display:grid;place-items:center;border:1px solid transparent;border-radius:9px;background:transparent;color:var(--muted);cursor:pointer;transition:color .18s,border-color .18s,background .18s}.password-visibility-toggle:hover,.password-visibility-toggle:focus-visible{color:var(--accent);border-color:var(--line);background:rgba(117,224,193,.09);outline:none}.password-visibility-toggle:focus-visible{box-shadow:0 0 0 3px rgba(117,224,193,.18)}.password-visibility-toggle svg{display:block;flex:none}

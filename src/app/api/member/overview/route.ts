@@ -1,7 +1,7 @@
 import { randomBytes, randomInt } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { inTransaction, query } from "@/lib/db";
-import { requireAdmin } from "@/lib/session";
+import { getCurrentUser, requireAdmin, type AuthUser } from "@/lib/session";
 import { assertSameOrigin } from "@/lib/security";
 
 export const runtime = "nodejs";
@@ -35,76 +35,202 @@ async function enumValue(client: import("pg").PoolClient, typeName: string, valu
   return candidate;
 }
 
+type MemberRateRow = { frequency: string; amount: string; effective_from: string; effective_to: string | null };
+
+function dateString(value: unknown): string {
+  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  return String(value ?? "").slice(0, 10);
+}
+
+function periodCount(frequency: string, from: string, today: string): number {
+  const start = new Date(`${from}T00:00:00.000Z`);
+  const end = new Date(`${today}T00:00:00.000Z`);
+  if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || start > end) return 0;
+  const days = Math.floor((end.getTime() - start.getTime()) / 86_400_000) + 1;
+  if (frequency === "DAY") return days;
+  if (frequency === "WEEK") return Math.floor((days - 1) / 7) + 1;
+  if (frequency === "MONTH") return (end.getUTCFullYear() - start.getUTCFullYear()) * 12 + end.getUTCMonth() - start.getUTCMonth() + 1;
+  return 0;
+}
+
+function addPeriod(from: string, frequency: string, periods: number): string | null {
+  if (periods <= 0) return from;
+  const date = new Date(`${from}T00:00:00.000Z`);
+  if (!Number.isFinite(date.getTime())) return null;
+  if (frequency === "DAY") date.setUTCDate(date.getUTCDate() + periods);
+  else if (frequency === "WEEK") date.setUTCDate(date.getUTCDate() + periods * 7);
+  else if (frequency === "MONTH") {
+    const day = date.getUTCDate();
+    const targetMonth = date.getUTCMonth() + periods;
+    date.setUTCDate(1);
+    date.setUTCMonth(targetMonth);
+    const lastDay = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
+    date.setUTCDate(Math.min(day, lastDay));
+  } else return null;
+  return date.toISOString().slice(0, 10);
+}
+
+async function readMemberOverview(user: AuthUser) {
+  if (user.role !== "MEMBER") throw new Error("MEMBER_ACCESS_REQUIRED");
+
+  const groupResult = await query<{ id: string; name: string }>(
+    "SELECT id,name FROM tontine.groups ORDER BY created_at LIMIT 1"
+  );
+  const group = groupResult.rows[0];
+  if (!group) throw new Error("GROUP_NOT_FOUND");
+
+  // Les membres suspendus/archivés conservent la consultation de leur historique.
+  // Seules les routes d'opérations et de présence appliquent les contrôles d'éligibilité.
+  const membershipResult = await query<{ id: string; group_id: string }>(
+    `SELECT id,group_id FROM tontine.memberships
+      WHERE user_id=$1 AND group_id=$2
+      ORDER BY created_at DESC LIMIT 1`,
+    [user.id, group.id]
+  );
+  const membership = membershipResult.rows[0];
+  if (!membership) throw new Error("MEMBERSHIP_NOT_FOUND");
+
+  const [settings, onlineMembers, contributions, draws, openCycle, ratesResult,
+    groupCollections, groupDraws, groupMembers, shareHistory, shareCount,
+    serverTime, proofs] = await Promise.all([
+    query(`SELECT ss.site_name,ss.admin_display_name,ss.logo_url,$1::text AS group_name,
+                  CASE WHEN EXISTS(SELECT 1 FROM tontine.site_logo_versions) THEN '/api/site/logo' ELSE ss.logo_url END AS effective_logo_url
+             FROM tontine.site_settings ss WHERE ss.id=1`, [group.name]),
+    query(`SELECT m.id,u.whatsapp_name,p.last_seen_at
+             FROM tontine.member_presence p JOIN tontine.memberships m ON m.id=p.membership_id
+             JOIN tontine.users u ON u.id=m.user_id
+            WHERE m.group_id=$1 AND p.last_seen_at>=now()-interval '60 seconds'
+              AND m.suspended_at IS NULL AND m.archived_at IS NULL
+              AND u.status='ACTIVE' AND u.role='MEMBER'
+            ORDER BY p.last_seen_at DESC`, [group.id]),
+    query(`SELECT c.id,(c.amount+COALESCE((SELECT sum(a.amount_delta) FROM tontine.contribution_adjustments a WHERE a.contribution_id=c.id),0))::text AS amount,
+                  c.payment_date,c.paid_at,c.method::text,c.reference_note,u.whatsapp_name AS member_name
+             FROM tontine.contributions c JOIN tontine.memberships m ON m.id=c.member_id
+             JOIN tontine.users u ON u.id=m.user_id
+            WHERE c.member_id=$1 ORDER BY c.payment_date DESC,c.paid_at DESC LIMIT 500`, [membership.id]),
+    query(`SELECT d.id,d.cycle_id,d.member_id,d.draw_number,d.selected_at,d.animation_started_at,d.animation_duration_ms,
+                  cy.cycle_number,u.whatsapp_name AS member_name,col.id AS collection_id,col.amount::text AS collected_amount,col.collected_at
+             FROM tontine.draws d JOIN tontine.cycles cy ON cy.id=d.cycle_id
+             JOIN tontine.memberships m ON m.id=d.member_id JOIN tontine.users u ON u.id=m.user_id
+             LEFT JOIN tontine.collections col ON col.draw_id=d.id
+            WHERE d.member_id=$1 ORDER BY cy.cycle_number DESC,d.draw_number DESC LIMIT 200`, [membership.id]),
+    query(`SELECT id,cycle_number,status,started_at FROM tontine.cycles
+            WHERE group_id=$1 AND status='OPEN' ORDER BY cycle_number DESC LIMIT 1`, [group.id]),
+    query<MemberRateRow>(`SELECT frequency,amount::text,effective_from::text,effective_to::text
+             FROM tontine.contribution_rates WHERE group_id=$1 AND effective_from<=CURRENT_DATE
+            ORDER BY effective_from DESC LIMIT 100`, [group.id]),
+    query(`SELECT * FROM (
+              SELECT c.id,d.cycle_id,d.member_id,
+                     (c.amount+COALESCE((SELECT sum(a.amount_delta) FROM tontine.collection_adjustments a WHERE a.collection_id=c.id),0))::text AS amount,
+                     c.collected_at,c.method::text,c.note,u.whatsapp_name AS member_name,cy.cycle_number,d.draw_number,'ROULETTE'::text AS source
+                FROM tontine.collections c JOIN tontine.draws d ON d.id=c.draw_id
+                JOIN tontine.cycles cy ON cy.id=d.cycle_id JOIN tontine.memberships m ON m.id=d.member_id
+                JOIN tontine.users u ON u.id=m.user_id WHERE cy.group_id=$1
+              UNION ALL
+              SELECT mc.id,mc.cycle_id,mc.member_id,
+                     (mc.amount+COALESCE((SELECT sum(a.amount_delta) FROM tontine.manual_collection_adjustments a WHERE a.manual_collection_id=mc.id),0))::text AS amount,
+                     mc.collected_at,mc.method::text,mc.note,u.whatsapp_name AS member_name,cy.cycle_number,NULL::integer AS draw_number,'MANUEL'::text AS source
+                FROM tontine.manual_collections mc JOIN tontine.cycles cy ON cy.id=mc.cycle_id
+                JOIN tontine.memberships m ON m.id=mc.member_id JOIN tontine.users u ON u.id=m.user_id
+               WHERE mc.group_id=$1
+            ) shared_collections ORDER BY collected_at DESC LIMIT 200`, [group.id]),
+    query(`SELECT d.id,d.cycle_id,d.member_id,d.draw_number,d.selected_at,d.animation_started_at,d.animation_duration_ms,
+                  cy.cycle_number,u.whatsapp_name AS member_name,col.id AS collection_id,col.amount::text AS collected_amount,col.collected_at
+             FROM tontine.draws d JOIN tontine.cycles cy ON cy.id=d.cycle_id
+             JOIN tontine.memberships m ON m.id=d.member_id JOIN tontine.users u ON u.id=m.user_id
+             LEFT JOIN tontine.collections col ON col.draw_id=d.id
+            WHERE cy.group_id=$1 ORDER BY cy.cycle_number DESC,d.draw_number DESC LIMIT 200`, [group.id]),
+    query(`SELECT m.id,u.whatsapp_name FROM tontine.memberships m JOIN tontine.users u ON u.id=m.user_id
+            WHERE m.group_id=$1 AND m.suspended_at IS NULL AND m.archived_at IS NULL
+              AND u.status='ACTIVE' AND u.role='MEMBER' ORDER BY u.whatsapp_name`, [group.id]),
+    query(`SELECT sh.id,sh.share_count,sh.effective_from::text,sh.reason,sh.created_at
+             FROM tontine.membership_share_history sh
+            WHERE sh.membership_id=$1 ORDER BY sh.effective_from DESC,sh.created_at DESC LIMIT 100`, [membership.id]),
+    query<{ share_count: number }>(`SELECT share_count FROM tontine.membership_share_history
+             WHERE membership_id=$1 AND effective_from<=CURRENT_DATE
+            ORDER BY effective_from DESC LIMIT 1`, [membership.id]),
+    query<{ server_now: string; server_date: string }>(
+      "SELECT clock_timestamp()::text AS server_now,CURRENT_DATE::text AS server_date"
+    ),
+    query(`SELECT id,member_id,source_type,source_id,file_name,mime_type,byte_size,created_at
+             FROM tontine.proof_attachments WHERE member_id=$1 ORDER BY created_at DESC LIMIT 300`, [membership.id])
+  ]);
+
+  const today = dateString(serverTime.rows[0]?.server_date);
+  const rateRows = ratesResult.rows;
+  const currentShareCount = Number(shareCount.rows[0]?.share_count ?? 1);
+  const activeRates = ["DAY", "WEEK", "MONTH"].flatMap(frequency => {
+    const currentRate = rateRows.find(rate => rate.frequency === frequency &&
+      (!rate.effective_to || rate.effective_to >= today));
+    return currentRate ? [{ frequency, rate: currentRate }] : [];
+  });
+  // La table des cotisations ne porte pas de fréquence par paiement.
+  // Si plusieurs fréquences sont simultanément actives, ne pas attribuer
+  // arbitrairement le même paiement à plusieurs échéanciers.
+  const contributionStatuses = activeRates.length === 1 ? activeRates.map(({ frequency, rate: currentRate }) => {
+    const periods = periodCount(frequency, dateString(currentRate.effective_from), today);
+    const paid = contributions.rows
+      .filter(row => dateString(row.payment_date) >= dateString(currentRate.effective_from))
+      .reduce((sum, row) => sum + BigInt(String(row.amount ?? 0)), 0n);
+    const expected = BigInt(currentRate.amount) * BigInt(periods) * BigInt(currentShareCount);
+    const missingAmount = paid < expected ? expected - paid : 0n;
+    const advanceAmount = paid > expected ? paid - expected : 0n;
+    const unitAmount = BigInt(currentRate.amount) * BigInt(currentShareCount);
+    const overduePeriods = missingAmount > 0n && unitAmount > 0n
+      ? Number((missingAmount + unitAmount - 1n) / unitAmount) : 0;
+    return {
+      frequency, status: paid < expected ? "EN_RETARD" : paid > expected ? "EN_AVANCE" : "A_JOUR",
+      expected: expected.toString(), paid: paid.toString(), balance: (paid - expected).toString(),
+      missingAmount: missingAmount.toString(), advanceAmount: advanceAmount.toString(), periods,
+      overduePeriods,
+      nextDueDate: addPeriod(dateString(currentRate.effective_from), frequency, periods),
+      shareCount: currentShareCount
+    };
+  }) : [];
+  const contributionStatusNote = activeRates.length > 1
+    ? "Plusieurs fréquences sont actives. Le registre ne rattache pas chaque paiement à une fréquence ; le statut est donc laissé non calculé pour éviter une estimation trompeuse."
+    : activeRates.length === 0 ? "Aucun tarif de cotisation actif." : undefined;
+
+  return {
+    settings: settings.rows[0] ? {
+      site_name: settings.rows[0].site_name,
+      admin_display_name: settings.rows[0].admin_display_name,
+      logo_url: settings.rows[0].effective_logo_url,
+      group_name: group.name
+    } : { site_name: "Tontine", admin_display_name: "", logo_url: null, group_name: group.name },
+    onlineMembers: onlineMembers.rows,
+    memberId: membership.id,
+    contributions: contributions.rows,
+    draws: draws.rows,
+    openCycle: openCycle.rows[0] ?? null,
+    rates: rateRows,
+    groupCollections: groupCollections.rows,
+    groupDraws: groupDraws.rows,
+    groupMembers: groupMembers.rows,
+    contributionStatuses,
+    contributionStatusNote,
+    shareHistory: shareHistory.rows,
+    currentShareCount,
+    serverNow: serverTime.rows[0]?.server_now ?? new Date().toISOString(),
+    proofs: proofs.rows
+  };
+}
+
 export async function GET() {
   try {
-    await requireAdmin();
-    const [group, settings, cycles, rates, contributions, draws, collections, manualCollections, members, onlineMembers, methods, adjustmentTypes, adjustments, serverTime, shareHistory, proofs, latestLogo] = await Promise.all([
-      query<{ id: string; name: string; currency: string }>("SELECT id,name,currency FROM tontine.groups ORDER BY created_at LIMIT 1"),
-      query("SELECT site_name,admin_display_name,logo_url,updated_at FROM tontine.site_settings WHERE id=1"),
-      query(`SELECT c.id,c.cycle_number,c.status,c.started_at,c.completed_at,
-                    count(d.id)::int AS draw_count,
-                    (SELECT count(*)::int FROM tontine.manual_collections mc WHERE mc.cycle_id=c.id) AS manual_count,
-                    (count(d.id)+(SELECT count(*)::int FROM tontine.manual_collections mc WHERE mc.cycle_id=c.id))::int AS assigned_count,
-                    (SELECT count(*)::int FROM tontine.memberships m JOIN tontine.users u ON u.id=m.user_id
-                      WHERE m.group_id=c.group_id AND m.suspended_at IS NULL AND m.archived_at IS NULL
-                        AND u.status='ACTIVE' AND u.role='MEMBER') AS eligible_count
-               FROM tontine.cycles c LEFT JOIN tontine.draws d ON d.cycle_id=c.id
-              GROUP BY c.id ORDER BY c.cycle_number DESC LIMIT 30`),
-      query(`SELECT id,frequency,amount::text,effective_from,effective_to FROM tontine.contribution_rates ORDER BY effective_from DESC LIMIT 30`),
-      query(`SELECT c.id,(c.amount+COALESCE((SELECT sum(a.amount_delta) FROM tontine.contribution_adjustments a WHERE a.contribution_id=c.id),0))::text AS amount,c.payment_date,c.paid_at,c.method::text,c.reference_note,
-                    u.whatsapp_name AS member_name,u.phone
-               FROM tontine.contributions c JOIN tontine.memberships m ON m.id=c.member_id
-               JOIN tontine.users u ON u.id=m.user_id ORDER BY c.paid_at DESC LIMIT 100`),
-      query(`SELECT d.id,d.cycle_id,d.member_id,d.draw_number,d.selected_at,d.animation_started_at,d.animation_duration_ms,u.whatsapp_name AS member_name,u.phone,
-                    cy.cycle_number, col.id AS collection_id,col.amount::text AS collected_amount,col.collected_at
-               FROM tontine.draws d JOIN tontine.cycles cy ON cy.id=d.cycle_id
-               JOIN tontine.memberships m ON m.id=d.member_id JOIN tontine.users u ON u.id=m.user_id
-               LEFT JOIN tontine.collections col ON col.draw_id=d.id
-              ORDER BY cy.cycle_number DESC,d.draw_number DESC LIMIT 100`),
-      query(`SELECT col.id,col.draw_id,(col.amount+COALESCE((SELECT sum(a.amount_delta) FROM tontine.collection_adjustments a WHERE a.collection_id=col.id),0))::text AS amount,col.collected_at,col.method::text,col.note,
-                    u.whatsapp_name AS member_name,cy.cycle_number,d.draw_number
-               FROM tontine.collections col JOIN tontine.draws d ON d.id=col.draw_id
-               JOIN tontine.cycles cy ON cy.id=d.cycle_id JOIN tontine.memberships m ON m.id=d.member_id
-               JOIN tontine.users u ON u.id=m.user_id ORDER BY col.collected_at DESC LIMIT 100`),
-      query(`SELECT mc.id,mc.cycle_id,mc.member_id,(mc.amount+COALESCE((SELECT sum(a.amount_delta) FROM tontine.manual_collection_adjustments a WHERE a.manual_collection_id=mc.id),0))::text AS amount,mc.collected_at,mc.method::text,mc.note,
-                    u.whatsapp_name AS member_name,cy.cycle_number,u.phone
-               FROM tontine.manual_collections mc JOIN tontine.cycles cy ON cy.id=mc.cycle_id
-               JOIN tontine.memberships m ON m.id=mc.member_id JOIN tontine.users u ON u.id=m.user_id
-              ORDER BY mc.collected_at DESC LIMIT 100`),
-      query(`SELECT m.id,u.whatsapp_name,u.phone,u.status,m.suspended_at,m.archived_at,COALESCE(sh.share_count,1)::int AS share_count,sh.effective_from AS shares_effective_from
-               FROM tontine.memberships m JOIN tontine.users u ON u.id=m.user_id
-               LEFT JOIN LATERAL (SELECT share_count,effective_from FROM tontine.membership_share_history WHERE membership_id=m.id AND effective_from<=CURRENT_DATE ORDER BY effective_from DESC LIMIT 1) sh ON true
-              WHERE u.role='MEMBER' ORDER BY u.whatsapp_name`),
-      query(`SELECT m.id,u.whatsapp_name,u.phone,p.last_seen_at FROM tontine.member_presence p
-               JOIN tontine.memberships m ON m.id=p.membership_id JOIN tontine.users u ON u.id=m.user_id
-              WHERE p.last_seen_at >= now()-interval '60 seconds' AND m.suspended_at IS NULL AND m.archived_at IS NULL AND u.status='ACTIVE'
-              ORDER BY p.last_seen_at DESC`),
-      query<{ enumlabel: string }>(`SELECT e.enumlabel FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
-        JOIN pg_enum e ON e.enumtypid=t.oid WHERE n.nspname='tontine' AND t.typname='payment_method' ORDER BY e.enumsortorder`),
-      query<{ enumlabel: string }>(`SELECT e.enumlabel FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
-        JOIN pg_enum e ON e.enumtypid=t.oid WHERE n.nspname='tontine' AND t.typname='adjustment_type' ORDER BY e.enumsortorder`),
-      query(`SELECT 'CONTRIBUTION' AS source,a.id,a.amount_delta::text,a.adjustment::text,a.reason,a.created_at
-               FROM tontine.contribution_adjustments a
-             UNION ALL
-             SELECT 'COLLECTION',a.id,a.amount_delta::text,a.adjustment::text,a.reason,a.created_at
-               FROM tontine.collection_adjustments a
-             UNION ALL
-             SELECT 'MANUAL_COLLECTION',a.id,a.amount_delta::text,a.adjustment::text,a.reason,a.created_at
-               FROM tontine.manual_collection_adjustments a ORDER BY created_at DESC LIMIT 100`),
-      query<{server_now:string}>("SELECT clock_timestamp()::text AS server_now"),
-      query(`SELECT sh.id,sh.share_count,sh.effective_from,sh.reason,sh.created_at,u.whatsapp_name AS member_name
-        FROM tontine.membership_share_history sh JOIN tontine.memberships m ON m.id=sh.membership_id
-        JOIN tontine.users u ON u.id=m.user_id ORDER BY sh.effective_from DESC,sh.created_at DESC LIMIT 200`),
-      query(`SELECT id,member_id,source_type,source_id,file_name,mime_type,byte_size,created_at
-        FROM tontine.proof_attachments ORDER BY created_at DESC LIMIT 300`)
-      ,query(`SELECT id FROM tontine.site_logo_versions ORDER BY created_at DESC,id DESC LIMIT 1`)
-    ]);
-    return NextResponse.json({ group: group.rows[0] ?? null, settings: settings.rows[0] ? {...settings.rows[0],logo_url:latestLogo.rowCount?"/api/site/logo":settings.rows[0].logo_url} : null, cycles: cycles.rows, rates: rates.rows,
-      contributions: contributions.rows, draws: draws.rows, collections: collections.rows, manualCollections: manualCollections.rows,
-      members: members.rows, onlineMembers: onlineMembers.rows, paymentMethods: methods.rows.map(x => x.enumlabel), adjustmentTypes: adjustmentTypes.rows.map(x => x.enumlabel), adjustments: adjustments.rows, serverNow: serverTime.rows[0].server_now, shareHistory: shareHistory.rows, proofs: proofs.rows });
+    const user = await getCurrentUser();
+    if (!user) return NextResponse.json({ error: "Session requise" }, { status: 401 });
+    const data = await readMemberOverview(user);
+    return NextResponse.json(data, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
-    return NextResponse.json({ error: message === "UNAUTHORIZED" ? "Accès administrateur requis" : "Lecture du registre impossible" }, { status: message === "UNAUTHORIZED" ? 403 : 503 });
+    const status = message === "MEMBER_ACCESS_REQUIRED" ? 403 :
+      message === "MEMBERSHIP_NOT_FOUND" ? 403 : message === "GROUP_NOT_FOUND" ? 503 : 503;
+    const errorText = message === "MEMBER_ACCESS_REQUIRED" ? "Cet espace est réservé aux membres." :
+      message === "MEMBERSHIP_NOT_FOUND" ? "Aucune appartenance au groupe n’est associée à ce compte." :
+      "Chargement de votre espace membre impossible.";
+    if (status === 503) console.error("[member/overview] Lecture impossible", error);
+    return NextResponse.json({ error: errorText }, { status, headers: { "Cache-Control": "private, no-store" } });
   }
 }
 
