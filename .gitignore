@@ -1,0 +1,15 @@
+node_modules
+.next
+.env
+.env.local
+.env.*.local
+dist
+*.log
+
+# Exclusions locales et secrets
+node_modules/
+.next/
+.env
+.env.*
+*.zip
+*.bak
