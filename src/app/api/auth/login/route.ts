@@ -124,8 +124,14 @@ export async function POST(request: NextRequest) {
       console.error("[auth/login] Configuration APP_ORIGIN invalide", { requestId, stage });
       return NextResponse.json({ error: "Configuration serveur invalide.", requestId }, { status: 500 });
     }
+    // Rate limiting is fail-closed in production: never continue password
+    // verification when the hosting platform/proxy did not provide a valid IP.
     if (code?.startsWith("CLIENT_IP_UNAVAILABLE")) {
-      console.error("[auth/login] Adresse IP client indisponible", { requestId, stage });
+      console.error("[auth/login] Adresse IP client indisponible", {
+        requestId,
+        stage,
+        hosting: process.env.VERCEL === "1" ? "vercel" : "custom-proxy"
+      });
       return NextResponse.json({ error: "Configuration réseau incomplète.", requestId }, { status: 503 });
     }
 

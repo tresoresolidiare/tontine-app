@@ -99,7 +99,7 @@ export async function enforceRateLimit(
 
   // In production, do not silently skip IP controls when the trusted proxy is misconfigured.
   if (process.env.NODE_ENV === "production" && !ip) {
-    throw new Error("CLIENT_IP_UNAVAILABLE: configure TRUSTED_PROXY_HOPS and proxy headers");
+    throw new Error("CLIENT_IP_UNAVAILABLE: Vercel client-IP headers are missing/invalid, or trusted proxy configuration is incomplete");
   }
 
   const rules = policy.rules({ ip, ...identifiers });

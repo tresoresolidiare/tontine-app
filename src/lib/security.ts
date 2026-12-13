@@ -5,7 +5,6 @@ import type { NextRequest } from "next/server";
 /**
  * Read and validate a cryptographic secret once at server startup.
  * Buffer.byteLength checks UTF-8 bytes (not JavaScript character count).
- * Returning `string` after the guard also keeps strict TypeScript typing sound.
  */
 function requireSecret(name: "RATE_LIMIT_HMAC_KEY" | "SESSION_PEPPER"): string {
   const value = process.env[name];
@@ -37,11 +36,68 @@ export function sha256(value: string): string {
 }
 
 /**
- * Trust X-Forwarded-For only when the hosting proxy is explicitly configured.
- * TRUSTED_PROXY_HOPS must equal the number of trusted proxies that append to XFF.
+ * Parse a single IP literal. Deliberately rejects ports, bracket notation,
+ * comma-separated chains and arbitrary text: these headers are expected to
+ * contain an IP literal, not an address supplied by an untrusted client.
+ */
+function parseSingleIp(value: string | null): string | null {
+  if (value === null) return null;
+  const candidate = value.trim();
+  if (!candidate || candidate.includes(",") || isIP(candidate) === 0) return null;
+  return candidate;
+}
+
+/**
+ * Vercel's edge overwrites X-Forwarded-For with the public client IP and also
+ * exposes that value as x-real-ip / x-vercel-forwarded-for. These are single
+ * IP values in a normal Vercel deployment, not a proxy chain to be indexed.
+ * TRUSTED_PROXY_HOPS therefore MUST NOT be subtracted on Vercel.
+ *
+ * Prefer x-vercel-forwarded-for because Vercel documents it as the preserved
+ * value when an additional proxy may overwrite x-forwarded-for. Fall back to
+ * x-real-ip and then x-forwarded-for for deployments where one alias is absent.
+ * If the first present header is malformed, fail closed instead of trusting a
+ * lower-priority header that could disagree.
+ */
+function getVercelClientIp(request: NextRequest): string | null {
+  const names = [
+    "x-vercel-forwarded-for",
+    "x-real-ip",
+    "x-forwarded-for"
+  ];
+
+  for (const name of names) {
+    const value = request.headers.get(name);
+    if (value !== null) return parseSingleIp(value);
+  }
+
+  return null;
+}
+
+/**
+ * Resolve the client IP using only a hosting platform's trusted proxy data.
+ *
+ * On Vercel, VERCEL=1 is a platform-provided runtime variable. Vercel has
+ * already resolved the client IP at its edge, so the value is read as a single
+ * address and TRUSTED_PROXY_HOPS is ignored.
+ *
+ * On other hosts, TRUSTED_PROXY_HOPS is the number of trusted proxies that
+ * append their observed peer address to the RIGHT of X-Forwarded-For. The
+ * address immediately to the left of those trusted hops is selected. Thus a
+ * single trusted proxy normally yields the rightmost XFF value (index length-1).
+ * The origin must not be publicly reachable around those trusted proxies.
  */
 export function getClientIp(request: NextRequest): string | null {
-  const hops = Number(process.env.TRUSTED_PROXY_HOPS ?? "0");
+  if (process.env.VERCEL === "1") {
+    return getVercelClientIp(request);
+  }
+
+  const rawHops = process.env.TRUSTED_PROXY_HOPS ?? "0";
+  if (!/^(0|[1-9]\d*)$/.test(rawHops)) {
+    throw new Error("TRUSTED_PROXY_HOPS must be an integer between 0 and 10");
+  }
+
+  const hops = Number(rawHops);
   if (!Number.isInteger(hops) || hops < 0 || hops > 10) {
     throw new Error("TRUSTED_PROXY_HOPS must be an integer between 0 and 10");
   }
@@ -50,11 +106,14 @@ export function getClientIp(request: NextRequest): string | null {
     return process.env.NODE_ENV === "development" ? "127.0.0.1" : null;
   }
 
-  const chain = request.headers.get("x-forwarded-for")
-    ?.split(",").map(value => value.trim()).filter(Boolean);
+  const rawForwardedFor = request.headers.get("x-forwarded-for");
+  if (rawForwardedFor === null) return null;
 
-  if (!chain || chain.length <= hops) return null;
-  const candidate = chain[chain.length - 1 - hops];
+  // Do not filter empty elements: doing so would shift the trusted-hop index.
+  const chain = rawForwardedFor.split(",").map(value => value.trim());
+  if (chain.some(value => value.length === 0) || chain.length < hops) return null;
+
+  const candidate = chain[chain.length - hops];
   return isIP(candidate) ? candidate : null;
 }
 
