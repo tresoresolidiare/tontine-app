@@ -11,10 +11,19 @@ export const registerSchema = z.object({
   otp: z.string().regex(/^[A-Z0-9]{8}$/)
 });
 
+/**
+ * `identifier` is the current login field. `phone` remains temporarily accepted
+ * for older clients. The route deliberately hides validation details behind the
+ * same generic 401 response as every other invalid credential pair.
+ */
 export const loginSchema = z.object({
-  phone: phoneSchema,
+  identifier: z.string().trim().min(1).max(32).optional(),
+  phone: z.string().trim().min(1).max(32).optional(),
   password: z.string().min(1).max(128)
-});
+}).refine(
+  value => Boolean(value.identifier) !== Boolean(value.phone),
+  "Un seul identifiant doit être fourni."
+);
 
 export const createOtpSchema = z.object({
   phone: phoneSchema

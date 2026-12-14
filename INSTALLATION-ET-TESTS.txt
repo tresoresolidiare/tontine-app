@@ -1,0 +1,79 @@
+ARGENT DE TONTINE — PATCH CONNEXION ADMINISTRATEUR
+===================================================
+
+FICHIERS
+--------
+src/app/api/auth/login/route.ts
+  Authentification côté serveur : identifiant administrateur configuré,
+  téléphone membre, scrypt, sessions HttpOnly, limitation et audit.
+
+src/lib/validation.ts
+  Accepte `identifier` (nouveau champ) ou `phone` (compatibilité API), mais pas
+  les deux simultanément. Les erreurs d'identifiant sont masquées par une réponse
+  générique 401.
+
+src/app/page.tsx
+  Formulaire de connexion mis à jour, avec conservation des contrôles d'affichage
+  du mot de passe déjà présents dans le code Module 009.
+
+config/admin-login.env.example
+  Exemple des variables à configurer côté serveur.
+
+CONFIGURATION PRODUCTION
+------------------------
+1. Dans Vercel > Project > Settings > Environment Variables, ajouter :
+       ADMIN_LOGIN_ID = votre identifiant secret exact à 3 chiffres
+   Choisir la valeur vous-même. Elle n'est pas inscrite dans le code.
+2. Ne pas créer NEXT_PUBLIC_ADMIN_LOGIN_ID.
+3. Ne pas committer la vraie valeur dans Git, ni l'inscrire dans le navigateur.
+4. Facultatif : définir DEFAULT_PHONE_COUNTRY_CODE avec l'indicatif téléphonique
+   des membres (chiffres seuls, sans +) si vous acceptez la saisie locale de
+   numéros à 8–10 chiffres. Les numéros E.164 restent acceptés sans cette variable.
+5. Redéployer après modification des variables d'environnement.
+
+RÈGLES D'AUTHENTIFICATION
+-------------------------
+- Un identifiant exactement à 3 chiffres est comparé à ADMIN_LOGIN_ID côté serveur.
+- S'il correspond, l'application recherche l'unique compte ADMIN et vérifie son
+  mot de passe avec le hash scrypt existant.
+- Les téléphones sont recherchés exclusivement avec role='MEMBER'. Un compte
+  ADMIN ne peut pas utiliser son numéro téléphonique pour ouvrir une session.
+- Une valeur ADMIN_LOGIN_ID absente ou mal configurée échoue fermée pour l'admin,
+  sans révéler la configuration. Les connexions membres restent possibles.
+- Si plusieurs comptes ADMIN existent, l'authentification administrateur échoue
+  fermée plutôt que de sélectionner arbitrairement un compte.
+- Toute erreur de credentials renvoie HTTP 401 avec exactement :
+       Numéro ou mot de passe incorrect
+- Le client mappe aussi toute réponse HTTP 401 sur ce message exact.
+- Le rate limiting IP + identifiant, l'audit, scrypt et le cookie HttpOnly restent.
+
+COMPATIBILITÉ
+-------------
+Le formulaire envoie `identifier`. L'API accepte aussi temporairement `phone`
+pour les anciens clients. Les deux champs ne peuvent pas être envoyés ensemble.
+
+TESTS QA
+--------
+1. ADMIN_LOGIN_ID + mot de passe administrateur correct : session ADMIN.
+2. ADMIN_LOGIN_ID + mauvais mot de passe : HTTP 401, message générique exact.
+3. Identifiant 3 chiffres incorrect : même HTTP 401 et même message.
+4. Téléphone E.164 membre + bon mot de passe : session MEMBER.
+5. Téléphone local 8–10 chiffres : connexion si DEFAULT_PHONE_COUNTRY_CODE est
+   configuré correctement et si le numéro normalisé correspond à users.phone.
+6. Téléphone inconnu ou mauvais mot de passe membre : même HTTP 401/message.
+7. Téléphone normal du compte ADMIN : refus générique.
+8. Compte suspendu/archivé : refus générique, aucune session.
+9. ADMIN_LOGIN_ID absent/mal formé : admin refusé sans indice ; membres autorisés.
+10. JSON invalide, champ manquant, identifiant vide, forme invalide, deux champs
+    simultanés : même HTTP 401 et message générique.
+11. Tester rate-limit, événements LOGIN et cookie HttpOnly/Secure/SameSite.
+12. Vérifier que la vraie valeur ADMIN_LOGIN_ID n'est jamais présente dans le
+    bundle navigateur, le dépôt Git ou les logs.
+
+VALIDATION
+----------
+Patch préparé à partir de la dernière version source Module 009 disponible.
+Aucun changement Neon ni déploiement n'a été effectué. Dans le projet local :
+       npm run typecheck
+       npm run build
+Puis effectuer les tests QA ci-dessus avant mise en production.
