@@ -145,6 +145,7 @@ export async function POST(request: NextRequest) {
       }
 
       if (action === "create_cycle") {
+        throw new Error("USE_MULTI_SHARE_CYCLE_API");
         const open = await client.query("SELECT id FROM tontine.cycles WHERE group_id=$1 AND status='OPEN' FOR UPDATE", [groupId]);
         if (open.rowCount) throw new Error("OPEN_CYCLE_EXISTS");
         const max = await client.query<{ next_number: string }>("SELECT COALESCE(MAX(cycle_number),0)+1 AS next_number FROM tontine.cycles WHERE group_id=$1", [groupId]);
@@ -172,15 +173,22 @@ export async function POST(request: NextRequest) {
       if (action === "set_member_shares") {
         const memberId = text(body.memberId, 36);
         const sharesRaw = typeof body.shareCount === "number" ? String(body.shareCount) : typeof body.shareCount === "string" ? body.shareCount.trim() : "";
-        if (!/^[1-9]\d{0,2}$/.test(sharesRaw) || Number(sharesRaw) > 100) throw new Error("INVALID_SHARE_COUNT");
+        if (!/^(0|[1-9]\d{0,2})$/.test(sharesRaw) || Number(sharesRaw) > 100) throw new Error("INVALID_SHARE_COUNT");
         const effectiveFrom = dateOnly(body.effectiveFrom);
+        const notBackdated = await client.query("SELECT $1::date>=CURRENT_DATE AS ok", [effectiveFrom]);
+        if (!notBackdated.rows[0].ok) throw new Error("SHARE_HISTORY_CANNOT_BE_BACKDATED");
         const reason = text(body.reason, 500);
         if (reason.length < 5) throw new Error("INVALID_REASON");
         const member = await client.query("SELECT id FROM tontine.memberships WHERE id=$1 AND group_id=$2 FOR UPDATE", [memberId, groupId]);
         if (!member.rowCount) throw new Error("MEMBER_NOT_FOUND");
         const inserted = await client.query(`INSERT INTO tontine.membership_share_history(membership_id,share_count,effective_from,reason,created_by)
           VALUES($1,$2,$3,$4,$5) RETURNING id,membership_id,share_count,effective_from,reason,created_at`, [memberId, Number(sharesRaw), effectiveFrom, reason, admin.id]);
-        await client.query("INSERT INTO tontine.audit_logs(actor_id,action,entity_type,entity_id,details) VALUES($1,'MEMBER_SHARES_SET','MEMBERSHIP',$2,$3::jsonb)", [admin.id, memberId, JSON.stringify({ shareCount: Number(sharesRaw), effectiveFrom, reason })]);
+        const activeCycle = await client.query("SELECT id FROM tontine.cycles WHERE group_id=$1 AND status='OPEN' ORDER BY cycle_number DESC LIMIT 1 FOR UPDATE", [groupId]);
+        if (activeCycle.rowCount) {
+          await client.query(`INSERT INTO tontine.membership_cycle_waitlist(membership_id,requested_share_count,target_cycle_id,reason,created_by)
+            VALUES($1,$2,$3,'SHARES_CHANGED',$4)`, [memberId, Number(sharesRaw), activeCycle.rows[0].id, admin.id]);
+        }
+        await client.query("INSERT INTO tontine.audit_logs(actor_id,action,entity_type,entity_id,details) VALUES($1,'MEMBER_SHARES_SET','MEMBERSHIP',$2,$3::jsonb)", [admin.id, memberId, JSON.stringify({ shareCount: Number(sharesRaw), effectiveFrom, reason, queuedForNextCycle: Boolean(activeCycle.rowCount) })]);
         return { action, shareHistory: inserted.rows[0] };
       }
 
@@ -200,6 +208,7 @@ export async function POST(request: NextRequest) {
       }
 
       if (action === "draw") {
+        throw new Error("USE_MULTI_SHARE_DRAW_API");
         const requestId = text(body.requestId,36);
         if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) throw new Error("INVALID_REQUEST_ID");
         const claim = await client.query("INSERT INTO tontine.operation_idempotency(request_key,actor_id,action) VALUES($1,$2,'DRAW') ON CONFLICT(request_key) DO NOTHING RETURNING request_key",[requestId,admin.id]);
@@ -289,7 +298,12 @@ export async function POST(request: NextRequest) {
         const source = await client.query<{id:string;amount:string}>(`SELECT id,amount::text FROM tontine.${sourceTable} WHERE id=$1 FOR UPDATE`,[sourceId]);
         if (!source.rowCount) throw new Error("SOURCE_NOT_FOUND");
         const currentAdjustments = await client.query<{total:string}>(`SELECT COALESCE(sum(amount_delta),0)::text AS total FROM tontine.${table} WHERE ${fk}=$1`,[sourceId]);
-        if (BigInt(source.rows[0].amount)+BigInt(currentAdjustments.rows[0].total)+BigInt(deltaRaw)<0n) throw new Error("INVALID_ADJUSTMENT_TOTAL");
+        const adjustedNet = BigInt(source.rows[0].amount)+BigInt(currentAdjustments.rows[0].total)+BigInt(deltaRaw);
+        if (adjustedNet<0n) throw new Error("INVALID_ADJUSTMENT_TOTAL");
+        if (action === "adjust_contribution") {
+          const allocated = await client.query<{ total: string }>("SELECT COALESCE(sum(a.amount+COALESCE((SELECT sum(x.amount_delta) FROM tontine.cycle_share_allocation_adjustments x WHERE x.allocation_id=a.id),0)),0)::text AS total FROM tontine.cycle_share_contribution_allocations a WHERE a.contribution_id=$1", [sourceId]);
+          if (adjustedNet < BigInt(allocated.rows[0].total)) throw new Error("ADJUSTMENT_BELOW_ALLOCATED");
+        }
         const inserted = await client.query(`INSERT INTO tontine.${table}(${fk},amount_delta,adjustment,reason,authorized_by)
           VALUES($1,$2,$3::tontine.adjustment_type,$4,$5) RETURNING id,amount_delta::text,adjustment::text,reason,created_at`,[sourceId,deltaRaw,adjustment,reason,admin.id]);
         await client.query("INSERT INTO tontine.audit_logs(actor_id,action,entity_type,entity_id,details) VALUES($1,'FINANCIAL_ADJUSTMENT', $2,$3,$4::jsonb)",[admin.id,table,inserted.rows[0].id,JSON.stringify({ sourceId,amountDelta:deltaRaw,adjustment,reason })]);
@@ -304,16 +318,16 @@ export async function POST(request: NextRequest) {
     const isAwardConflict = constraint === "cycle_awards_cycle_member_key";
     const isShareDateConflict = constraint === "membership_share_history_member_date_unique";
     const status = isAwardConflict || isShareDateConflict ? 409 : message === "UNAUTHORIZED" ? 403
-      : ["RATE_EFFECTIVE_DATE_CONFLICT","OPEN_CYCLE_EXISTS","MEMBER_NOT_ELIGIBLE","MEMBER_ALREADY_AWARDED","COLLECTION_ALREADY_RECORDED","OPEN_CYCLE_NOT_FOUND","NO_ELIGIBLE_MEMBER","IDEMPOTENCY_CONFLICT","REQUEST_IN_PROGRESS"].includes(message) ? 409
+      : ["RATE_EFFECTIVE_DATE_CONFLICT","OPEN_CYCLE_EXISTS","ADJUSTMENT_BELOW_ALLOCATED","MEMBER_NOT_ELIGIBLE","MEMBER_ALREADY_AWARDED","COLLECTION_ALREADY_RECORDED","OPEN_CYCLE_NOT_FOUND","NO_ELIGIBLE_MEMBER","IDEMPOTENCY_CONFLICT","REQUEST_IN_PROGRESS","SHARE_HISTORY_CANNOT_BE_BACKDATED"].includes(message) ? 409
       : message === "SOURCE_NOT_FOUND" || message === "DRAW_NOT_FOUND" || message === "SITE_SETTINGS_NOT_FOUND" || message === "MEMBER_NOT_FOUND" ? 404
-      : message.startsWith("INVALID_") || message === "UNKNOWN_ACTION" ? 400 : 500;
+      : message.startsWith("INVALID_") || message === "UNKNOWN_ACTION" || message.startsWith("USE_MULTI_SHARE_") ? 400 : 500;
     const safe: Record<string,string> = {
       UNAUTHORIZED:"Accès administrateur requis", INVALID_INPUT:"Données invalides", INVALID_AMOUNT:"Montant invalide",
-      INVALID_AMOUNT_DELTA:"Le montant de régularisation doit être non nul", INVALID_ADJUSTMENT_TOTAL:"La régularisation ferait passer le montant net sous zéro", INVALID_DATE:"Date invalide", INVALID_ENUM_VALUE:"Valeur de liste invalide",
-      INVALID_FREQUENCY:"Fréquence invalide", INVALID_SHARE_COUNT:"Le nombre de parts doit être compris entre 1 et 100", MEMBER_NOT_FOUND:"Membre introuvable", RATE_EFFECTIVE_DATE_CONFLICT:"Une date d’effet identique ou antérieure existe déjà pour cette fréquence", INVALID_REQUEST_ID:"Identifiant de requête invalide", IDEMPOTENCY_CONFLICT:"Identifiant de requête déjà utilisé", REQUEST_IN_PROGRESS:"Cette demande est déjà en cours", INVALID_REASON:"Justification trop courte", OPEN_CYCLE_EXISTS:"Un cycle est déjà ouvert",
+      INVALID_AMOUNT_DELTA:"Le montant de régularisation doit être non nul", INVALID_ADJUSTMENT_TOTAL:"La régularisation ferait passer le montant net sous zéro", ADJUSTMENT_BELOW_ALLOCATED:"La régularisation ne peut pas réduire une cotisation sous le montant déjà affecté aux parts", INVALID_DATE:"Date invalide", INVALID_ENUM_VALUE:"Valeur de liste invalide",
+      INVALID_FREQUENCY:"Fréquence invalide", INVALID_SHARE_COUNT:"Le nombre de parts doit être compris entre 0 et 100", MEMBER_NOT_FOUND:"Membre introuvable", RATE_EFFECTIVE_DATE_CONFLICT:"Une date d’effet identique ou antérieure existe déjà pour cette fréquence", INVALID_REQUEST_ID:"Identifiant de requête invalide", IDEMPOTENCY_CONFLICT:"Identifiant de requête déjà utilisé", REQUEST_IN_PROGRESS:"Cette demande est déjà en cours", INVALID_REASON:"Justification trop courte", SHARE_HISTORY_CANNOT_BE_BACKDATED:"Une modification de parts ne peut pas prendre effet dans le passé.", OPEN_CYCLE_EXISTS:"Un cycle est déjà ouvert",
       MEMBER_NOT_ELIGIBLE:"Ce membre est suspendu, archivé ou inactif", MEMBER_ALREADY_AWARDED:"Ce membre a déjà été bénéficiaire dans ce cycle", OPEN_CYCLE_NOT_FOUND:"Cycle ouvert introuvable",
       NO_ELIGIBLE_MEMBER:"Aucun membre éligible pour ce cycle", DRAW_NOT_FOUND:"Tirage introuvable", COLLECTION_ALREADY_RECORDED:"Le ramassage de ce tour est déjà enregistré", SOURCE_NOT_FOUND:"Opération source introuvable",
-      GROUP_NOT_FOUND:"Groupe unique introuvable", SITE_SETTINGS_NOT_FOUND:"Paramètres du site introuvables", INVALID_LOGO_URL:"Le logo doit être une URL HTTPS ou un chemin local commençant par /", UNKNOWN_ACTION:"Action inconnue"
+      GROUP_NOT_FOUND:"Groupe unique introuvable", SITE_SETTINGS_NOT_FOUND:"Paramètres du site introuvables", INVALID_LOGO_URL:"Le logo doit être une URL HTTPS ou un chemin local commençant par /", UNKNOWN_ACTION:"Action inconnue", USE_MULTI_SHARE_CYCLE_API:"Utilisez le module de gestion des parts pour créer un cycle tarifé.", USE_MULTI_SHARE_DRAW_API:"Utilisez la roulette par part du module de gestion des parts."
     };
     console.error("[admin/ledger]", message);
     return NextResponse.json({ error: isAwardConflict ? "Ce membre a déjà été bénéficiaire dans ce cycle" : isShareDateConflict ? "Un historique de parts existe déjà pour cette date" : safe[message] ?? "Opération impossible. Vérifiez le registre et les journaux serveur." }, { status });

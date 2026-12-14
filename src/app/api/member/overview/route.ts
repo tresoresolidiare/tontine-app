@@ -91,8 +91,8 @@ async function readMemberOverview(user: AuthUser) {
   if (!membership) throw new Error("MEMBERSHIP_NOT_FOUND");
 
   const [settings, onlineMembers, contributions, draws, openCycle, ratesResult,
-    groupCollections, groupDraws, groupMembers, shareHistory, shareCount,
-    serverTime, proofs] = await Promise.all([
+    groupCollections, groupDraws, groupMembers, shareHistory, shareCount, cycleShareSlots, cycleShareSummary, cycleShareDraws, cycleShareParticipants,
+    cycleSharePayouts, serverTime, proofs] = await Promise.all([
     query(`SELECT ss.site_name,ss.admin_display_name,ss.logo_url,$1::text AS group_name,
                   CASE WHEN EXISTS(SELECT 1 FROM tontine.site_logo_versions) THEN '/api/site/logo' ELSE ss.logo_url END AS effective_logo_url
              FROM tontine.site_settings ss WHERE ss.id=1`, [group.name]),
@@ -114,7 +114,7 @@ async function readMemberOverview(user: AuthUser) {
              JOIN tontine.memberships m ON m.id=d.member_id JOIN tontine.users u ON u.id=m.user_id
              LEFT JOIN tontine.collections col ON col.draw_id=d.id
             WHERE d.member_id=$1 ORDER BY cy.cycle_number DESC,d.draw_number DESC LIMIT 200`, [membership.id]),
-    query(`SELECT id,cycle_number,status,started_at FROM tontine.cycles
+    query(`SELECT id,cycle_number,status,started_at,daily_contribution_per_share::text,reference_target_per_share::text FROM tontine.cycles
             WHERE group_id=$1 AND status='OPEN' ORDER BY cycle_number DESC LIMIT 1`, [group.id]),
     query<MemberRateRow>(`SELECT frequency,amount::text,effective_from::text,effective_to::text
              FROM tontine.contribution_rates WHERE group_id=$1 AND effective_from<=CURRENT_DATE
@@ -149,6 +149,40 @@ async function readMemberOverview(user: AuthUser) {
     query<{ share_count: number }>(`SELECT share_count FROM tontine.membership_share_history
              WHERE membership_id=$1 AND effective_from<=CURRENT_DATE
             ORDER BY effective_from DESC LIMIT 1`, [membership.id]),
+    query(`SELECT s.id AS slot_id,s.cycle_id,s.unit_number,c.cycle_number,c.daily_contribution_per_share::text,c.reference_target_per_share::text,
+                  (SELECT a.id FROM tontine.cycle_share_awards a WHERE a.slot_id=s.id) AS award_id,
+                  (SELECT d.draw_number FROM tontine.cycle_share_draws d WHERE d.slot_id=s.id) AS draw_number,
+                  (SELECT (p.amount+COALESCE((SELECT sum(x.amount_delta) FROM tontine.cycle_share_payout_adjustments x WHERE x.payout_id=p.id),0))::text FROM tontine.cycle_share_payouts p WHERE p.slot_id=s.id) AS payout_amount,
+                  (SELECT GREATEST(0,b.amount-COALESCE((SELECT sum(a.amount+COALESCE((SELECT sum(x.amount_delta) FROM tontine.cycle_share_allocation_adjustments x WHERE x.allocation_id=a.id),0)) FROM tontine.cycle_share_contribution_allocations a WHERE a.slot_id=s.id AND a.allocated_at>b.created_at),0))::text
+                     FROM (SELECT e.amount,e.created_at FROM tontine.cycle_share_exit_events e WHERE e.slot_id=s.id AND e.event_type='EXIT_AFTER_PAYOUT'
+                           UNION ALL SELECT t.outstanding_amount,t.created_at FROM tontine.cycle_share_transfer_events t WHERE t.slot_id=s.id) b ORDER BY b.created_at DESC LIMIT 1) AS outstanding_balance,
+                  COALESCE((SELECT sum(a.amount+COALESCE((SELECT sum(x.amount_delta) FROM tontine.cycle_share_allocation_adjustments x WHERE x.allocation_id=a.id),0)) FROM tontine.cycle_share_contribution_allocations a WHERE a.slot_id=s.id),0)::text AS allocated_amount,
+                  (c.daily_contribution_per_share*GREATEST(0,CURRENT_DATE-c.started_at::date+1))::text AS expected_amount
+             FROM tontine.cycle_share_slots s JOIN tontine.cycles c ON c.id=s.cycle_id
+            WHERE s.membership_id=$1 OR (SELECT t.to_membership_id FROM tontine.cycle_share_transfer_events t WHERE t.slot_id=s.id ORDER BY t.created_at DESC LIMIT 1)=$1
+            ORDER BY c.cycle_number DESC,s.unit_number`, [membership.id]),
+    query(`SELECT c.id AS cycle_id,c.cycle_number,c.status,c.daily_contribution_per_share::text,c.reference_target_per_share::text,
+                  COALESCE(sum(a.amount+COALESCE((SELECT sum(x.amount_delta) FROM tontine.cycle_share_allocation_adjustments x WHERE x.allocation_id=a.id),0)),0)::text AS allocated_amount,
+                  COALESCE(c.daily_contribution_per_share*GREATEST(0,CURRENT_DATE-c.started_at::date+1),0)::text AS expected_per_share,
+                  count(DISTINCT s.id)::int AS share_count
+             FROM tontine.cycles c LEFT JOIN tontine.cycle_share_slots s ON s.cycle_id=c.id AND (s.membership_id=$1 OR (SELECT t.to_membership_id FROM tontine.cycle_share_transfer_events t WHERE t.slot_id=s.id ORDER BY t.created_at DESC LIMIT 1)=$1)
+             LEFT JOIN tontine.cycle_share_contribution_allocations a ON a.slot_id=s.id
+            WHERE c.group_id=$2 AND c.status='OPEN' GROUP BY c.id LIMIT 1`, [membership.id,group.id]),
+    query(`SELECT d.id,d.cycle_id,d.slot_id,d.draw_number,d.selected_at,d.animation_started_at,d.animation_duration_ms,
+                  c.cycle_number,s.unit_number,u.whatsapp_name AS member_name
+             FROM tontine.cycle_share_draws d JOIN tontine.cycles c ON c.id=d.cycle_id
+             JOIN tontine.cycle_share_slots s ON s.id=d.slot_id JOIN tontine.memberships m ON m.id=s.membership_id
+             JOIN tontine.users u ON u.id=m.user_id WHERE c.group_id=$1 ORDER BY d.selected_at DESC LIMIT 100`, [group.id]),
+    query(`SELECT s.id AS slot_id,s.cycle_id,s.unit_number,s.membership_id AS member_id,u.whatsapp_name,
+                  EXISTS(SELECT 1 FROM tontine.cycle_share_awards a WHERE a.slot_id=s.id) AS awarded
+             FROM tontine.cycle_share_slots s JOIN tontine.cycles c ON c.id=s.cycle_id
+             JOIN tontine.memberships m ON m.id=s.membership_id JOIN tontine.users u ON u.id=m.user_id
+            WHERE c.group_id=$1 AND (c.status='OPEN' OR c.id=(SELECT id FROM tontine.cycles WHERE group_id=$1 ORDER BY cycle_number DESC LIMIT 1)) AND m.suspended_at IS NULL AND m.archived_at IS NULL AND u.status='ACTIVE' AND u.role='MEMBER'
+            ORDER BY s.unit_number,u.whatsapp_name`, [group.id]),
+    query(`SELECT p.id,p.cycle_id,p.slot_id,(p.amount+COALESCE((SELECT sum(x.amount_delta) FROM tontine.cycle_share_payout_adjustments x WHERE x.payout_id=p.id),0))::text AS amount,p.paid_at,p.method::text,p.note,c.cycle_number,s.unit_number,u.whatsapp_name AS member_name
+             FROM tontine.cycle_share_payouts p JOIN tontine.cycles c ON c.id=p.cycle_id
+             JOIN tontine.cycle_share_slots s ON s.id=p.slot_id JOIN tontine.memberships m ON m.id=s.membership_id
+             JOIN tontine.users u ON u.id=m.user_id WHERE c.group_id=$1 ORDER BY p.paid_at DESC LIMIT 200`, [group.id]),
     query<{ server_now: string; server_date: string }>(
       "SELECT clock_timestamp()::text AS server_now,CURRENT_DATE::text AS server_date"
     ),
@@ -167,7 +201,7 @@ async function readMemberOverview(user: AuthUser) {
   // La table des cotisations ne porte pas de fréquence par paiement.
   // Si plusieurs fréquences sont simultanément actives, ne pas attribuer
   // arbitrairement le même paiement à plusieurs échéanciers.
-  const contributionStatuses = activeRates.length === 1 ? activeRates.map(({ frequency, rate: currentRate }) => {
+  const contributionStatuses: Array<{frequency:string;status:string;expected:string;paid:string;balance:string;missingAmount:string;advanceAmount:string;periods:number;overduePeriods:number;nextDueDate:string|null;shareCount:number}> = activeRates.length === 1 ? activeRates.map(({ frequency, rate: currentRate }) => {
     const periods = periodCount(frequency, dateString(currentRate.effective_from), today);
     const paid = contributions.rows
       .filter(row => dateString(row.payment_date) >= dateString(currentRate.effective_from))
@@ -187,9 +221,25 @@ async function readMemberOverview(user: AuthUser) {
       shareCount: currentShareCount
     };
   }) : [];
-  const contributionStatusNote = activeRates.length > 1
+  let contributionStatusNote = activeRates.length > 1
     ? "Plusieurs fréquences sont actives. Le registre ne rattache pas chaque paiement à une fréquence ; le statut est donc laissé non calculé pour éviter une estimation trompeuse."
     : activeRates.length === 0 ? "Aucun tarif de cotisation actif." : undefined;
+  const cycleSummary = cycleShareSummary.rows[0] ?? null;
+  if (cycleSummary?.daily_contribution_per_share && Number(cycleSummary.share_count ?? 0)===0) {
+    contributionStatuses.splice(0, contributionStatuses.length);
+    contributionStatusNote = "Inscription ou parts en attente du prochain cycle : aucune part n’a été intégrée au cycle actif.";
+  } else if (cycleSummary?.daily_contribution_per_share) {
+    const expected = BigInt(String(cycleSummary.expected_per_share ?? 0)) * BigInt(Number(cycleSummary.share_count ?? 0));
+    const paid = BigInt(String(cycleSummary.allocated_amount ?? 0));
+    const missing = expected > paid ? expected - paid : 0n;
+    const advance = paid > expected ? paid - expected : 0n;
+    contributionStatuses.splice(0, contributionStatuses.length, {
+      frequency: "DAY", status: paid < expected ? "EN_RETARD" : paid > expected ? "EN_AVANCE" : "A_JOUR",
+      expected: expected.toString(), paid: paid.toString(), balance: (paid-expected).toString(),
+      missingAmount: missing.toString(), advanceAmount: advance.toString(), periods: 0,
+      overduePeriods: 0, nextDueDate: null, shareCount: Number(cycleSummary.share_count ?? 0)
+    });
+  }
 
   return {
     settings: settings.rows[0] ? {
@@ -211,6 +261,11 @@ async function readMemberOverview(user: AuthUser) {
     contributionStatusNote,
     shareHistory: shareHistory.rows,
     currentShareCount,
+    cycleShareSlots: cycleShareSlots.rows,
+    cycleShareSummary: cycleSummary,
+    cycleShareDraws: cycleShareDraws.rows,
+    cycleShareParticipants: cycleShareParticipants.rows,
+    cycleSharePayouts: cycleSharePayouts.rows,
     serverNow: serverTime.rows[0]?.server_now ?? new Date().toISOString(),
     proofs: proofs.rows
   };

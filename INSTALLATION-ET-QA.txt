@@ -1,0 +1,136 @@
+ARGENT DE TONTINE — MODULE 009
+==============================
+
+CONTENU
+-------
+sql/009_multi_share_cycles.sql
+  Migration additive : parts individualisées, snapshot par cycle, allocations,
+  caisse réelle, remboursements différés, reprises de parts, ajustements append-only,
+  verrouillage des tarifs et gardes PostgreSQL.
+
+src/...
+  Fichiers complets modifiés et nouvelle page /gestion/parts.
+  Les corrections précédentes de l'espace membre et de l'IP Vercel sont conservées
+  dans les fichiers inclus afin de ne pas les écraser lors de l'intégration.
+
+AUCUN .env, package.json, package-lock.json ou node_modules n'est inclus.
+
+INSTALLATION
+------------
+1. Faire une sauvegarde complète du projet et de la base Neon.
+2. Décompresser ce ZIP à la racine du projet Next.js, en conservant les dossiers.
+3. Dans Neon > base neondb > SQL Editor, exécuter UNE SEULE FOIS :
+       sql/009_multi_share_cycles.sql
+4. Ne pas relancer les migrations 001 à 008.
+5. Dans le projet :
+       npm run typecheck
+       npm run build
+6. Déployer seulement après validation des deux commandes.
+
+RÈGLES IMPORTANTES
+------------------
+- Le tarif journalier par part est obligatoire à la création d'un nouveau cycle.
+  Il est stocké sur le cycle et verrouillé ; changer le tarif d'un nouveau cycle
+  n'altère jamais les cycles passés.
+- Pour un cycle ouvert antérieur à 009 sans tarif récupérable depuis l'ancien tarif
+  DAY, l'administrateur doit utiliser une seule fois le formulaire « Figer le tarif
+  de ce cycle migré ». Après cela, le tarif est verrouillé.
+- Un membre peut avoir zéro part ; les parts fermées restent dans l'historique et
+  ne réapparaissent pas au cycle suivant. Les identifiants des parts fermées ne sont
+  jamais réutilisés.
+- Le repère 51 000 F est un objectif d'affichage fixe par part, jamais une entrée
+  de caisse, une créance encaissée ou un montant de ramassage automatique.
+- Les cotisations déjà enregistrées doivent être affectées explicitement à chaque
+  part dans /gestion/parts. Une somme non affectée n'entre pas dans la caisse du
+  cycle. L'affectation doit rester inférieure ou égale au montant net réellement
+  encaissé de la cotisation et concerner le bon membre et le bon cycle.
+- Les ramassages et remboursements sont enregistrés séparément après remise réelle
+  de l'argent. Le serveur et PostgreSQL refusent tout montant supérieur à la caisse
+  disponible réellement constituée.
+- Un tirage déjà effectué mais pas encore payé peut être annulé logiquement lors
+  d'une sortie : le tirage et l'attribution restent dans l'historique, un événement
+  AWARD_CANCELLED est ajouté, puis le remboursement des cotisations réellement
+  affectées devient dû à la clôture.
+- Après paiement effectif, la sortie crée une obligation restante. Le montant de
+  départ est confirmé par l'administrateur (le repère 51 000 F n'est pas utilisé
+  comme formule de dette). Les nouvelles cotisations réellement affectées à cette
+  part diminuent le solde. Une reprise approuvée par l'administrateur transfère le
+  solde calculé côté serveur et la propriété de la part au cycle suivant. Le nombre
+  de parts du détenteur précédent est ajusté dans un nouvel événement d'historique ;
+  l'identité de la part transférée reste stable et le nouveau détenteur la conserve
+  au cycle suivant.
+- Le démarrage du cycle suivant est refusé tant que les ramassages du cycle précédent,
+  les remboursements différés et les obligations non reprises ne sont pas soldés.
+- Les tables de mouvements du module sont append-only. Les corrections sont des
+  écritures de régularisation signées, datées et justifiées ; aucune ligne d'origine
+  n'est modifiée ni supprimée.
+
+PARCOURS ADMINISTRATEUR
+-----------------------
+- /gestion : ouvrir « Créer un cycle tarifé et gérer les parts ».
+- /gestion/parts : définir le tarif du cycle, lancer la roulette par part, attribuer
+  manuellement un tour sans créer de faux paiement, affecter les cotisations,
+  enregistrer les ramassages, demander une sortie, payer un remboursement et
+  approuver une reprise.
+- /suivi : les membres voient leurs parts, les tirages par part, les ramassages
+  réellement payés et l'animation synchronisée.
+- Quand un cycle est ouvert, /gestion/parts et /suivi rafraîchissent les données
+  toutes les secondes en mode serverless ; hors Vercel, les notifications SSE
+  PostgreSQL déclenchent également le rafraîchissement.
+
+SCÉNARIOS QA CRITIQUES
+---------------------
+1. Créer un cycle avec un tarif saisi par l'administrateur ; vérifier que le tarif
+   est enregistré, affiché sur le cycle et verrouillé contre toute modification.
+2. Vérifier qu'aucun montant journalier fixe (750, 1 000, 2 000 ou autre) n'existe
+   dans les calculs ; changer le tarif au cycle suivant et vérifier que le passé
+   reste inchangé.
+3. Donner deux parts à un membre : deux slots distincts doivent être créés ; le
+   membre peut gagner deux tours distincts pendant le même cycle.
+4. Inscrire un membre ou augmenter ses parts pendant un cycle ouvert : aucune part
+   nouvelle ne doit apparaître dans le snapshot courant ; elle apparaît au cycle
+   suivant.
+5. Affecter une cotisation à la mauvaise personne, à une date antérieure au cycle,
+   ou au-delà du montant net encaissé : PostgreSQL doit refuser l'opération.
+6. Enregistrer des cotisations non affectées : elles ne doivent pas augmenter la
+   caisse disponible. Vérifier qu'un ramassage supérieur à la caisse est refusé.
+7. Double-cliquer sur la roulette / rejouer la même requête : un seul tirage doit
+   être créé pour la même clé d'idempotence.
+8. Vérifier qu'un membre suspendu ne peut pas être tiré. Le cycle ne doit pas se
+   clôturer tant que ses parts restent non résolues ; l'administrateur doit les
+   réactiver ou enregistrer une sortie.
+9. Sortir une part avant ramassage, après un tirage mais avant paiement : le tirage
+   reste conservé, l'annulation logique est ajoutée et le remboursement correspond
+   à 100 % des cotisations nettes réellement affectées à cette part.
+10. Vérifier qu'aucun remboursement n'est possible avant la clôture du cycle et
+    qu'il ne peut dépasser ni le dû ni la caisse réellement disponible.
+11. Sortir après ramassage : aucun remboursement de cotisations n'est créé ; le
+    solde restant est visible, diminué par les nouvelles cotisations affectées.
+12. Approuver une reprise : seul un membre actif du groupe peut être choisi ; le
+    serveur calcule le solde repris et le nouveau détenteur conserve la part au
+    cycle suivant.
+13. Vérifier qu'un nouveau cycle est refusé tant qu'un ramassage, un remboursement
+    différé ou une obligation non reprise reste en attente.
+14. Tenter UPDATE, DELETE et TRUNCATE sur les nouveaux registres financiers :
+    PostgreSQL doit refuser chaque opération.
+15. Tester les régularisations positives et négatives : aucun montant net négatif,
+    aucune allocation au-delà de la cotisation source et aucun dépassement de caisse.
+16. Tester la synchronisation sur plusieurs téléphones : l'animation doit utiliser
+    animation_started_at et animation_duration_ms fournis par le serveur.
+
+VALIDATION TECHNIQUE
+--------------------
+Le contrôle syntaxique TypeScript/TSX effectué sur les 44 fichiers du projet n'a
+signalé aucune erreur de parsing. Le typecheck complet et le build n'ont pas pu être
+validés dans l'environnement de préparation : les paquets de types @types/node,
+@types/pg, @types/react et @types/react-dom y sont incomplets. Il faut donc exécuter
+npm run typecheck et npm run build dans l'environnement Termux/Vercel du projet.
+La migration SQL n'a pas été exécutée sur Neon : son exécution et les tests de
+transactions doivent être faits sur une sauvegarde/staging avant production. Le ZIP
+source de référence disponible pour la préparation contient les migrations 004 à 008,
+mais pas les DDL initiaux 001 à 003 ; les noms de rôles et GRANT initiaux ne peuvent
+pas être revérifiés à partir de cette archive. La migration utilise les fonctions
+reject_ledger_mutation() et notify_realtime_change() créées dans les migrations 004
+et 006, qui doivent donc déjà être présentes. Exécuter la migration avec le rôle
+propriétaire qui possède les droits sur le schéma tontine et vérifier que le rôle
+utilisé par DATABASE_URL peut lire/insérer dans les nouvelles tables.

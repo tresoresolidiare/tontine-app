@@ -60,10 +60,22 @@ export async function POST(request: NextRequest) {
       );
       const id = inserted.rows[0].id as string;
 
-      await client.query(
-        "INSERT INTO tontine.memberships(group_id, user_id) VALUES ($1, $2)",
+      const membershipInserted = await client.query(
+        "INSERT INTO tontine.memberships(group_id, user_id) VALUES ($1, $2) RETURNING id",
         [group.rows[0].id, id]
       );
+      // Inscription pendant un cycle ouvert : entrée en attente du cycle suivant.
+      const openCycle = await client.query(
+        "SELECT id FROM tontine.cycles WHERE group_id=$1 AND status='OPEN' ORDER BY cycle_number DESC LIMIT 1 FOR UPDATE",
+        [group.rows[0].id]
+      );
+      if (openCycle.rowCount) {
+        await client.query(
+          `INSERT INTO tontine.membership_cycle_waitlist(membership_id,requested_share_count,target_cycle_id,reason)
+           VALUES($1,1,$2,'NEW_REGISTRATION')`,
+          [membershipInserted.rows[0].id, openCycle.rows[0].id]
+        );
+      }
       await client.query(
         "UPDATE tontine.otp_invitations SET consumed_at = now() WHERE id = $1 AND consumed_at IS NULL",
         [invitation.id]
